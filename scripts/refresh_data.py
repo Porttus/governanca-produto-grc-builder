@@ -69,7 +69,8 @@ def batch_fetch(ids, fields):
     all_items = []
     for i in range(0, len(ids), 200):
         chunk = ids[i:i + 200]
-        payload = json.dumps({"ids": chunk, "fields": fields})
+        # errorPolicy=Omit: um item apagado ou sem permissao nao derruba o lote inteiro
+        payload = json.dumps({"ids": chunk, "fields": fields, "errorPolicy": "Omit"})
         result = subprocess.run(
             ["curl", "-s", "-u", f":{PAT}", "-H", "Content-Type: application/json",
              "-d", payload,
@@ -77,7 +78,7 @@ def batch_fetch(ids, fields):
             capture_output=True, text=True,
         )
         data = json.loads(result.stdout)
-        all_items.extend(data.get("value", []))
+        all_items.extend([x for x in data.get("value", []) if x])
         time.sleep(0.05)
     return all_items
 
@@ -1509,6 +1510,86 @@ FLOW_WEIGHT = {"New": 0, "Backlog": .05, "Aguardando Refinamento": .1, "Em refin
                "Active": .5, "A fazer": .1, "Descoberta": .5, "Decisão": .8}
 
 
+# ===== Regua de conclusao pelos boards da equipe Inovacao (definida pela Juliana em 01/12/2026) =====
+# Iniciativas (Feature, Discovery, Solicitacao...): vale a coluna do board "Iniciativas".
+# Quando a iniciativa ja tem tarefas (User Story, Bug, Melhoria, Spike) no board "Tarefas" da Inovacao,
+# vale a MEDIA das tarefas, cada uma na sua coluna (entrar no board = 50%).
+# Fora de qualquer board de Inovacao (outras areas, item excluido): 0%, com aviso.
+INOVACAO_AREA = "GRC Builder\\Inovação"
+INICIATIVA_TYPES = {"Discovery", "Feature", "Solicitação", "Incidente", "Iniciativas"}
+TASK_TYPES = {"User Story", "Bug", "Melhoria", "Spike"}
+BOARD_INICIATIVAS = {"new": 10, "aguardando apresentacao": 10, "em apresentacao": 20, "criando demandas": 30,
+                     "pronta pra downstream": 40, "fazendo": 40, "feito": 100}
+BOARD_TAREFAS = {"new": 50, "priorizada": 50, "em refinamento": 50, "em desenvolvimento": 50,
+                 "validacao visual": 60, "aguardando pr": 70, "em teste": 80, "pronta para deploy": 90, "closed": 100}
+# quando a tarefa nao traz a coluna do board, usa o estado (o board da Inovacao mapeia estados para colunas)
+STATE_TAREFAS = {"Validação visual": 60, "Aguardando Teste": 60, "Aguardando PR": 70, "Em teste": 80,
+                 "Resolved": 90, "Closed": 100}
+
+
+def _bnorm(s):
+    s = _ud.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _in_inovacao(area):
+    area = area or ""
+    return area == INOVACAO_AREA or area.startswith(INOVACAO_AREA + "\\")
+
+
+def _task_pct(f):
+    col = f.get("System.BoardColumn")
+    c = _bnorm(col)
+    if c in BOARD_TAREFAS:
+        return BOARD_TAREFAS[c], col
+    st = f.get("System.State")
+    return STATE_TAREFAS.get(st, 50), (st or "?")
+
+
+def _bp(pct, board, col, n, detail):
+    pct = int(pct)
+    disc = min(pct, 40)
+    return {"pct": pct, "board": board, "col": col, "n": n, "detail": detail,
+            "parts": {"disc": disc, "plan": 0, "exec": pct - disc}}
+
+
+def board_progress(i, t, desc, descendants):
+    """Conclusao (0-100) de uma iniciativa pela regua dos boards de Inovacao."""
+    typ = t.get("System.WorkItemType")
+    area = t.get("System.AreaPath") or ""
+    col = t.get("System.BoardColumn") or ""
+    st = t.get("System.State")
+    if not _in_inovacao(area):
+        return _bp(0, "fora", None, 0, "fora do board de Inovação (área " + (area.split("\\")[-1] or "?") + ")")
+    if typ in TASK_TYPES:
+        pct, lbl = _task_pct(t)
+        return _bp(pct, "tarefas", lbl, 1, "Tarefas · " + str(lbl) + " = " + str(pct) + "%")
+    if typ not in INICIATIVA_TYPES:
+        return _bp(0, "fora", None, 0, "tipo " + str(typ) + " sem régua nos boards de Inovação")
+    if _bnorm(col) == "feito" or st in ("Feito", "Closed"):
+        return _bp(100, "iniciativas", col or st, 0, "Iniciativas · Feito = 100%")
+    tasks = [desc[x] for x in descendants(i)
+             if desc[x].get("System.WorkItemType") in TASK_TYPES and desc[x].get("System.State") != "Removed"
+             and _in_inovacao(desc[x].get("System.AreaPath"))]
+    if tasks:
+        vals = [_task_pct(f) for f in tasks]
+        pct = int(sum(v for v, _ in vals) / len(vals) + 0.5)
+        cnt = Counter((v, lbl) for v, lbl in vals)
+        resumo = ", ".join(str(n) + " em " + str(lbl) for (v, lbl), n in sorted(cnt.items()))
+        return _bp(pct, "tarefas", None, len(tasks),
+                   "Tarefas · média de " + str(len(tasks)) + " tarefa" + ("s" if len(tasks) != 1 else "") + " (" + resumo + ") = " + str(pct) + "%")
+    pct = BOARD_INICIATIVAS.get(_bnorm(col))
+    if pct is None:
+        return _bp(0, "iniciativas", col or None, 0, "Iniciativas · coluna \"" + (col or "?") + "\" sem regra = 0%")
+    return _bp(pct, "iniciativas", col, 0, "Iniciativas · " + col + " = " + str(pct) + "%")
+
+
+def board_progress_missing():
+    return {"pct": 0, "board": "fora", "col": None, "n": 0,
+            "detail": "fora do board de Inovação (item não encontrado no Azure DevOps: excluído ou sem acesso)",
+            "parts": {"disc": 0, "plan": 0, "exec": 0}}
+
+
 def build_strategy_azure(html, roadmap_horizons):
     seed = read_json_block(html, "strategy-portfolio-seed", {})
     ids = sorted({int(re.sub(r"\D", "", str(v.get("azureId") or k))) for k, v in seed.items()
@@ -1522,7 +1603,7 @@ def build_strategy_azure(html, roadmap_horizons):
         return {"generated": NOW.strftime("%d/%m/%Y"), "items": {}}
     print(f"Calculando a conclusão de {len(ids)} demandas para a Visão Estratégica...")
     fields = ["System.Id", "System.WorkItemType", "System.State", "System.Parent", "System.Title",
-              "Microsoft.VSTS.Scheduling.StoryPoints"]
+              "Microsoft.VSTS.Scheduling.StoryPoints", "System.AreaPath", "System.BoardColumn"]
     roots = ids + list(PORTFOLIO_DELIVERY.values())
     top = {it["id"]: it["fields"] for it in batch_fetch(roots, fields)}
     desc, frontier = {}, roots[:]
@@ -1559,6 +1640,10 @@ def build_strategy_azure(html, roadmap_horizons):
     for i in ids:
         t = top.get(i)
         if not t:
+            bp = board_progress_missing()
+            out[str(i)] = {"progress": 0, "parts": bp["parts"], "board": "fora", "col": None, "n": 0, "detail": bp["detail"],
+                           "base": {"discState": None, "type": None}, "disc": "Item não encontrado", "azTitle": "",
+                           "note": "não encontrado no Azure DevOps (excluído ou sem acesso)", "deliv": [], "forecast": ""}
             continue
         typ, st = t["System.WorkItemType"], t["System.State"]
         deliv, forecast = [], ""   # sem previsão P85 na Visão Estratégica
@@ -1584,10 +1669,11 @@ def build_strategy_azure(html, roadmap_horizons):
                 parts = {"disc": 20, "plan": 10 if n else 0, "exec": round(70 * (ef or 0))}
             note = typ + " · " + st + (f" · {n} itens" if n and typ in ("Feature", "Solicitação")
                                        else (" · sem histórias criadas" if typ in ("Feature", "Solicitação") else ""))
-        out[str(i)] = {"progress": sum(parts.values()), "parts": parts,
+        bp = board_progress(i, t, desc, descendants)
+        out[str(i)] = {"progress": bp["pct"], "parts": bp["parts"], "board": bp["board"], "col": bp["col"], "n": bp["n"], "detail": bp["detail"],
                        "base": {"discState": st, "type": typ}, "disc": typ + " · " + st,
                        "azTitle": t.get("System.Title", ""), "note": note, "deliv": deliv, "forecast": forecast}
-    print(f"  {len(out)} iniciativas com conclusão calculada")
+    print(f"  {len(out)} iniciativas com conclusão calculada (régua dos boards de Inovação)")
     return {"generated": NOW.strftime("%d/%m/%Y %H:%M"), "items": out}
 
 
