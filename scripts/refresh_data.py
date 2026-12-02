@@ -1514,8 +1514,10 @@ FLOW_WEIGHT = {"New": 0, "Backlog": .05, "Aguardando Refinamento": .1, "Em refin
 # Iniciativas (Feature, Discovery, Solicitacao...): vale a coluna do board "Iniciativas".
 # Quando a iniciativa ja tem tarefas (User Story, Bug, Melhoria, Spike) no board "Tarefas" da Inovacao,
 # vale a MEDIA das tarefas, cada uma na sua coluna (entrar no board = 50%).
-# Fora de qualquer board de Inovacao (outras areas, item excluido): 0%, com aviso.
+# O board de Delivery usa a MESMA logica (suas colunas equivalem por estado: Fazendo=Criando Demandas, Em teste, Resolved=Pronta para deploy...).
+# Fora dos boards de Inovacao e Delivery (area Discovery, item excluido): 0%, com aviso; se tiver Feature de entrega vinculada, vale a dela.
 INOVACAO_AREA = "GRC Builder\\Inovação"
+DELIVERY_AREA = "GRC Builder\\Delivery"
 INICIATIVA_TYPES = {"Discovery", "Feature", "Solicitação", "Incidente", "Iniciativas"}
 TASK_TYPES = {"User Story", "Bug", "Melhoria", "Spike"}
 BOARD_INICIATIVAS = {"new": 10, "aguardando apresentacao": 10, "em apresentacao": 20, "criando demandas": 30,
@@ -1523,6 +1525,7 @@ BOARD_INICIATIVAS = {"new": 10, "aguardando apresentacao": 10, "em apresentacao"
 BOARD_TAREFAS = {"new": 50, "priorizada": 50, "em refinamento": 50, "em desenvolvimento": 50,
                  "validacao visual": 60, "aguardando pr": 70, "em teste": 80, "pronta para deploy": 90, "closed": 100}
 # quando a tarefa nao traz a coluna do board, usa o estado (o board da Inovacao mapeia estados para colunas)
+STATE_INICIATIVAS_DELIVERY = {"New": 10, "A fazer": 20, "Fazendo": 30, "Feito": 100}
 STATE_TAREFAS = {"Validação visual": 60, "Aguardando Teste": 60, "Aguardando PR": 70, "Em teste": 80,
                  "Resolved": 90, "Closed": 100}
 
@@ -1532,9 +1535,17 @@ def _bnorm(s):
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def _in_inovacao(area):
+def _in_area(area, base):
     area = area or ""
-    return area == INOVACAO_AREA or area.startswith(INOVACAO_AREA + "\\")
+    return area == base or area.startswith(base + "\\")
+
+
+def _in_inovacao(area):
+    return _in_area(area, INOVACAO_AREA)
+
+
+def _in_boards(area):
+    return _in_area(area, INOVACAO_AREA) or _in_area(area, DELIVERY_AREA)
 
 
 def _task_pct(f):
@@ -1559,18 +1570,18 @@ def board_progress(i, t, desc, descendants):
     area = t.get("System.AreaPath") or ""
     col = t.get("System.BoardColumn") or ""
     st = t.get("System.State")
-    if not _in_inovacao(area):
-        return _bp(0, "fora", None, 0, "fora do board de Inovação (área " + (area.split("\\")[-1] or "?") + ")")
+    if not _in_boards(area):
+        return _bp(0, "fora", None, 0, "fora dos boards de Inovação e Delivery (área " + (area.split("\\")[-1] or "?") + ")")
     if typ in TASK_TYPES:
         pct, lbl = _task_pct(t)
         return _bp(pct, "tarefas", lbl, 1, "Tarefas · " + str(lbl) + " = " + str(pct) + "%")
     if typ not in INICIATIVA_TYPES:
-        return _bp(0, "fora", None, 0, "tipo " + str(typ) + " sem régua nos boards de Inovação")
+        return _bp(0, "fora", None, 0, "tipo " + str(typ) + " sem régua nos boards de Inovação e Delivery")
     if _bnorm(col) == "feito" or st in ("Feito", "Closed"):
         return _bp(100, "iniciativas", col or st, 0, "Iniciativas · Feito = 100%")
     tasks = [desc[x] for x in descendants(i)
              if desc[x].get("System.WorkItemType") in TASK_TYPES and desc[x].get("System.State") != "Removed"
-             and _in_inovacao(desc[x].get("System.AreaPath"))]
+             and _in_boards(desc[x].get("System.AreaPath"))]
     if tasks:
         vals = [_task_pct(f) for f in tasks]
         pct = int(sum(v for v, _ in vals) / len(vals) + 0.5)
@@ -1578,15 +1589,30 @@ def board_progress(i, t, desc, descendants):
         resumo = ", ".join(str(n) + " em " + str(lbl) for (v, lbl), n in sorted(cnt.items()))
         return _bp(pct, "tarefas", None, len(tasks),
                    "Tarefas · média de " + str(len(tasks)) + " tarefa" + ("s" if len(tasks) != 1 else "") + " (" + resumo + ") = " + str(pct) + "%")
-    pct = BOARD_INICIATIVAS.get(_bnorm(col))
+    pct = STATE_INICIATIVAS_DELIVERY.get(st) if _in_area(area, DELIVERY_AREA) else BOARD_INICIATIVAS.get(_bnorm(col))
     if pct is None:
         return _bp(0, "iniciativas", col or None, 0, "Iniciativas · coluna \"" + (col or "?") + "\" sem regra = 0%")
     return _bp(pct, "iniciativas", col, 0, "Iniciativas · " + col + " = " + str(pct) + "%")
 
 
+def board_progress_with_delivery(i, t, deliv, top, desc, descendants):
+    """Como board_progress, mas um item fora dos boards (ex.: Discovery) usa a(s) Feature(s) de entrega vinculada(s)."""
+    bp = board_progress(i, t, desc, descendants)
+    if bp["board"] != "fora" or not deliv:
+        return bp
+    subs = [(d["id"], board_progress(d["id"], top[d["id"]], desc, descendants)) for d in deliv if d["id"] in top]
+    subs = [(did, x) for did, x in subs if x["board"] != "fora"]
+    if not subs:
+        return bp
+    pct = int(sum(x["pct"] for _, x in subs) / len(subs) + 0.5)
+    ids = ", ".join("#" + str(did) for did, _ in subs)
+    return _bp(pct, "entrega", None, sum(x["n"] for _, x in subs),
+               "via entrega " + ids + " (" + ("Delivery" if _in_area(top[subs[0][0]].get("System.AreaPath"), DELIVERY_AREA) else "Inovação") + "): " + subs[0][1]["detail"])
+
+
 def board_progress_missing():
     return {"pct": 0, "board": "fora", "col": None, "n": 0,
-            "detail": "fora do board de Inovação (item não encontrado no Azure DevOps: excluído ou sem acesso)",
+            "detail": "fora dos boards de Inovação e Delivery (item não encontrado no Azure DevOps: excluído ou sem acesso)",
             "parts": {"disc": 0, "plan": 0, "exec": 0}}
 
 
@@ -1669,7 +1695,7 @@ def build_strategy_azure(html, roadmap_horizons):
                 parts = {"disc": 20, "plan": 10 if n else 0, "exec": round(70 * (ef or 0))}
             note = typ + " · " + st + (f" · {n} itens" if n and typ in ("Feature", "Solicitação")
                                        else (" · sem histórias criadas" if typ in ("Feature", "Solicitação") else ""))
-        bp = board_progress(i, t, desc, descendants)
+        bp = board_progress_with_delivery(i, t, deliv, top, desc, descendants)
         out[str(i)] = {"progress": bp["pct"], "parts": bp["parts"], "board": bp["board"], "col": bp["col"], "n": bp["n"], "detail": bp["detail"],
                        "base": {"discState": st, "type": typ}, "disc": typ + " · " + st,
                        "azTitle": t.get("System.Title", ""), "note": note, "deliv": deliv, "forecast": forecast}
