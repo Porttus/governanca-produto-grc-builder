@@ -48,11 +48,16 @@ FM_FLOW_TYPES = ["Melhoria", "User Story", "Bug", "Spike", "Incidente", "Iniciat
 FM_ALL_TYPES = ["Feature", "Solicitação", "Melhoria", "User Story", "Bug", "Spike", "Incidente", "Iniciativas"]
 EXCLUDE_FE = {"Feature", "Solicitação", "Discovery"}
 EXCLUDE_SCATTER = {"Feature", "Solicitação"}
-DEV_EXCLUDE = {"Lucas Shihomatsu", "Jonathan Assunção", "Thamerson Gomes",
+DEV_EXCLUDE = {"Lucas Shihomatsu", "Amanda Ribeiro", "Thamerson Gomes",
                "Victor Resaghi", "Cesar Costa"}
 
 WINDOW_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 NOW = datetime.now(timezone.utc)
+# Visão geral: recorte semestral (1º semestre = jan a jun, 2º = jul a dez), do início do semestre até hoje
+SEM_START = datetime(NOW.year, 1 if NOW.month <= 6 else 7, 1, tzinfo=timezone.utc)
+PREV_SEM_START = datetime(NOW.year if SEM_START.month == 7 else NOW.year - 1, 1 if SEM_START.month == 7 else 7, 1, tzinfo=timezone.utc)
+SEM_NAME = ("2º" if SEM_START.month == 7 else "1º") + " semestre"
+PREV_SEM_NAME = ("1º" if SEM_START.month == 7 else "2º") + " semestre"
 
 
 def wiql(query):
@@ -756,7 +761,7 @@ def build_predictability():
     fields = ["System.Id", "Microsoft.VSTS.Scheduling.TargetDate", "Microsoft.VSTS.Common.ClosedDate"]
     items = batch_fetch(ids, fields)
 
-    deltas = []
+    deltas, deltas_sem = [], []
     for it in items:
         f = it["fields"]
         target = f.get("Microsoft.VSTS.Scheduling.TargetDate")
@@ -766,6 +771,17 @@ def build_predictability():
         t = datetime.fromisoformat(target.replace("Z", "+00:00"))
         c = datetime.fromisoformat(closed.replace("Z", "+00:00"))
         deltas.append((c.date() - t.date()).days)
+        if c >= SEM_START:
+            deltas_sem.append((c.date() - t.date()).days)
+
+    def summarize(ds):
+        n = len(ds)
+        if not n:
+            return {"n_items": 0, "on_time_pct": None, "on_time_tol7_pct": None, "median_delay_days": None}
+        return {"n_items": n,
+                "on_time_pct": round(100 * sum(1 for d in ds if d <= 0) / n, 1),
+                "on_time_tol7_pct": round(100 * sum(1 for d in ds if d <= 7) / n, 1),
+                "median_delay_days": sorted(ds)[n // 2]}
 
     n = len(deltas)
     if n == 0:
@@ -785,6 +801,8 @@ def build_predictability():
             "avg_delay_days": avg_delay,
             "median_delay_days": median_delay,
         }
+    result["semestre"] = summarize(deltas_sem)
+    result["semestre"]["desde"] = SEM_START.strftime("%Y-%m-%d")
     print(f"  Previsibilidade: {result}")
     return result
 
@@ -877,14 +895,17 @@ EFFORT_INIT = {"Feature": "Inovação", "Solicitação": "Evolução", "Incident
                "Iniciativas": "Correção", "Discovery": "Discovery"}
 
 
-def build_effort_mix(n_months=5):
-    print("Calculando esforço por frente (dias em andamento, pela iniciativa pai)...")
-    first_this = NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    months = []
-    m = first_this
-    for _ in range(n_months):
-        m = (m - timedelta(days=1)).replace(day=1)
-        months.insert(0, m)
+def _month_starts(a, b):
+    out, m = [], a.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    while m <= b:
+        out.append(m)
+        m = (m + timedelta(days=32)).replace(day=1)
+    return out
+
+
+def build_effort_mix():
+    print(f"Calculando esforço por frente no {SEM_NAME} (dias em andamento, pela iniciativa pai)...")
+    months = _month_starts(PREV_SEM_START, NOW)   # semestre anterior + semestre atual (para comparar)
     win_start = months[0]
     q = (f"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
          f"AND [System.WorkItemType] IN ('Melhoria','User Story','Bug','Spike') "
@@ -915,7 +936,7 @@ def build_effort_mix(n_months=5):
     mkeys = [d.strftime("%Y-%m") for d in months]
     eff = {k: Counter() for k in mkeys}
     feat_eff = Counter()
-    last = mkeys[-1]
+    sem_keys = {d.strftime("%Y-%m") for d in months if d >= SEM_START}
     for it in items:
         f = it["fields"]
         a = parse_dt(f.get("Microsoft.VSTS.Common.ActivatedDate"))
@@ -935,17 +956,25 @@ def build_effort_mix(n_months=5):
             if k in eff:
                 d = (nxt - t).total_seconds() / 86400
                 eff[k][cat] += d
-                if k == last and cat == "Inovação" and init_id:
+                if k in sem_keys and cat == "Inovação" and init_id:
                     feat_eff[init_id] += d
             t = nxt
 
-    def pcts(k):
-        tot = sum(eff[k][c] for c in EFFORT_CATS)
-        return [round(100 * eff[k][c] / tot, 1) if tot else 0 for c in EFFORT_CATS]
+    def pcts_of(keys):
+        agg = Counter()
+        for k in keys:
+            agg.update(eff[k])
+        tot = sum(agg[c] for c in EFFORT_CATS)
+        return [round(100 * agg[c] / tot, 1) if tot else 0 for c in EFFORT_CATS]
 
-    tend = [[MESES_PT[d.month - 1][:3].capitalize(), pcts(d.strftime("%Y-%m"))] for d in months]
-    cur, prev = tend[-1][1], (tend[-2][1] if len(tend) > 1 else None)
-    mes, mes_prev = MESES_PT[months[-1].month - 1], MESES_PT[months[-2].month - 1] if len(months) > 1 else ""
+    sem_months = [d for d in months if d >= SEM_START]
+    tend = [[MESES_PT[d.month - 1][:3].capitalize() + ("*" if d.month == NOW.month and d.year == NOW.year else ""),
+             pcts_of([d.strftime("%Y-%m")])] for d in sem_months]
+    cur = pcts_of([d.strftime("%Y-%m") for d in sem_months])
+    prev_keys = [d.strftime("%Y-%m") for d in months if d < SEM_START]
+    prev = pcts_of(prev_keys) if prev_keys else None
+    mes = f"{MESES_PT[sem_months[0].month - 1][:3]} a {MESES_PT[sem_months[-1].month - 1][:3]}"
+    mes_prev = "no " + PREV_SEM_NAME
 
     def r(x):
         return int(round(x))
@@ -957,7 +986,7 @@ def build_effort_mix(n_months=5):
         return f"{r(p)}% do esforço foi para {alvo}"
 
     def vs(p, q):
-        return f"Era {r(q)}% em {mes_prev}" if q is not None else ""
+        return f"Era {r(q)}% {mes_prev}" if q is not None else ""
 
     sub_inov = vs(cur[0], prev[0] if prev else None)
     if feat_eff:
@@ -974,6 +1003,7 @@ def build_effort_mix(n_months=5):
     ]
     out = {
         "mes": mes,
+        "periodo": f"no {SEM_NAME} ({mes}, até hoje)",
         "fonte": "dias em andamento · itens classificados pela iniciativa pai: Feature = Inovação, Solicitação = Evolução, Incidente = Correção",
         "atual": [[c, cur[i]] for i, c in enumerate(EFFORT_CATS)],
         "tend": tend,
@@ -1042,14 +1072,10 @@ def _fetch_exec_with_parents(win_start):
     return items, allw
 
 
-def build_correction_by_area(n_months=3):
-    print("Calculando Correção por área do produto (últimos 3 meses fechados)...")
-    first_this = NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    months, m = [], first_this
-    for _ in range(n_months):
-        m = (m - timedelta(days=1)).replace(day=1)
-        months.insert(0, m)
-    bounds = [(d, (d + timedelta(days=32)).replace(day=1)) for d in months]
+def build_correction_by_area():
+    print(f"Calculando Correção por área do produto ({SEM_NAME}, até hoje)...")
+    months = _month_starts(SEM_START, NOW)
+    bounds = [(d, min(NOW, (d + timedelta(days=32)).replace(day=1))) for d in months]
     items, allw = _fetch_exec_with_parents(months[0])
 
     def is_correction(f):
@@ -1100,6 +1126,7 @@ def build_correction_by_area(n_months=3):
     out = {
         "months": [MESES_PT[d.month - 1][:3].capitalize() for d in months],
         "period": f"{MESES_PT[months[0].month - 1][:3]} a {MESES_PT[months[-1].month - 1][:3]}",
+        "period_label": f"{SEM_NAME}, de {SEM_START.strftime('%d/%m')} até hoje",
         "areas": areas,
         "n_items": n_items,
         "identified_pct": round(100 * (n_items - n_sem) / n_items) if n_items else 0,
@@ -1108,42 +1135,59 @@ def build_correction_by_area(n_months=3):
     return out
 
 
-def build_flow_in_out(n_weeks=8, types=("Melhoria", "Bug")):
-    """Entrada × saída semanal por tipo (Bug e Melhoria).
-    Entrada = itens ABERTOS na semana (CreatedDate) · Saída = itens concluídos na semana (Closed/Feito/Resolved).
-    Responde se o backlog de cada tipo está crescendo ou diminuindo."""
-    print("Calculando entrada × saída semanal (abertura × conclusão, Bug e Melhoria)...")
-    monday = (NOW - timedelta(days=NOW.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    weeks = [monday - timedelta(weeks=i) for i in range(n_weeks, 0, -1)]
-    start = weeks[0]
+def build_flow_in_out(types=("Melhoria", "Bug")):
+    """Entrada × saída mensal no semestre, por tipo (Bug e Melhoria), com o saldo do legado.
+    Legado = itens criados antes do início do semestre e ainda abertos nessa data.
+    Criados = abertos no semestre (CreatedDate) · Entregues = concluídos no semestre (Closed/Feito/Resolved).
+    Saldo hoje = legado + criados - entregues = itens abertos agora. Cancelados (Removed) ficam fora."""
+    print(f"Calculando criados × entregues no {SEM_NAME} (Bug e Melhoria, com legado)...")
+    done = ("Closed", "Feito", "Resolved")
+    months = _month_starts(SEM_START, NOW)
+    start = SEM_START
     tw = ",".join(f"'{t}'" for t in types)
     q = (f"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
          f"AND [System.WorkItemType] IN ({tw}) "
          f"AND [System.State] <> 'Removed' "
-         f"AND ([System.CreatedDate] >= '{start.strftime('%Y-%m-%d')}' "
+         f"AND ([System.State] NOT IN ('Closed','Feito','Resolved') "
          f"OR [Microsoft.VSTS.Common.ClosedDate] >= '{start.strftime('%Y-%m-%d')}')")
     ids = [wi["id"] for wi in wiql(q).get("workItems", [])]
     items = batch_fetch(ids, ["System.Id", "System.WorkItemType", "System.State",
                               "System.CreatedDate", "Microsoft.VSTS.Common.ClosedDate"])
-    ent = {t: Counter() for t in types}
-    sai = {t: Counter() for t in types}
-    for it in items:
-        f = it["fields"]
-        t = f.get("System.WorkItemType")
-        if t not in ent:
-            continue
-        cr = parse_dt(f.get("System.CreatedDate"))
-        c = parse_dt(f.get("Microsoft.VSTS.Common.ClosedDate"))
-        if cr and start <= cr < monday:
-            ent[t][(cr - timedelta(days=cr.weekday())).date()] += 1
-        if c and f.get("System.State") in ("Closed", "Feito", "Resolved") and start <= c < monday:
-            sai[t][(c - timedelta(days=c.weekday())).date()] += 1
-    out = {"labels": [w.strftime("%d/%m") for w in weeks], "basis": "abertura", "types": []}
+    mk = [m.strftime("%Y-%m") for m in months]
+    out = {"labels": [MESES_PT[m.month - 1][:3].capitalize() + ("*" if m.month == NOW.month and m.year == NOW.year else "")
+                      for m in months],
+           "unit": "mês", "basis": "abertura", "since": start.strftime("%Y-%m-%d"), "sem": SEM_NAME, "types": []}
     for t in types:
-        rows = [[ent[t][w.date()], sai[t][w.date()]] for w in weeks]
-        out["types"].append({"type": t, "weeks": rows,
-                             "in": sum(r[0] for r in rows), "out": sum(r[1] for r in rows)})
-        print(f"  {t}: abertos {out['types'][-1]['in']} · concluídos {out['types'][-1]['out']}")
+        ent, sai = Counter(), Counter()
+        legado = criados = entregues = entregues_legado = abertos_hoje = 0
+        for it in items:
+            f = it["fields"]
+            if f.get("System.WorkItemType") != t:
+                continue
+            cr = parse_dt(f.get("System.CreatedDate"))
+            c = parse_dt(f.get("Microsoft.VSTS.Common.ClosedDate"))
+            is_done = f.get("System.State") in done
+            if is_done and not c:
+                continue
+            old_item = cr and cr < start
+            if old_item:
+                legado += 1
+            else:
+                criados += 1
+                ent[cr.strftime("%Y-%m")] += 1
+            if is_done:
+                entregues += 1
+                entregues_legado += 1 if old_item else 0
+                sai[c.strftime("%Y-%m")] += 1
+            else:
+                abertos_hoje += 1
+        rows = [[ent[k], sai[k]] for k in mk]
+        out["types"].append({"type": t, "weeks": rows, "in": criados, "out": entregues,
+                             "legado": legado, "entregues_legado": entregues_legado,
+                             "entregues_novos": entregues - entregues_legado, "saldo": abertos_hoje})
+        assert legado + criados - entregues == abertos_hoje
+        print(f"  {t}: legado {legado} · criados {criados} · entregues {entregues} "
+              f"({entregues_legado} do legado) · saldo hoje {abertos_hoje}")
     return out
 
 
@@ -1217,6 +1261,11 @@ def build_completion_fronts():
 #  iniciativa nas últimas 8 semanas, 85% de confiança.
 # =========================================================
 ROADMAP_BUCKETS = {7108}
+# Roadmap por horizonte: lido da coluna do board "Iniciativas" do time Inovação
+# (o board não mapeia a coluna Fazendo para um estado próprio; por isso vale a coluna, não o State)
+INOVACAO_KANBAN_COL = "WEF_19E51B19EE7F4585B449006B3B8C70C5_Kanban.Column"
+RMH_PROXIMO_COLS = ["New", "Aguardando Apresentação", "Em Apresentação", "Criando Demandas", "Pronta pra Downstream"]
+RMH_AGORA_COLS = ["Fazendo"]
 
 
 def build_roadmap_horizons(sim_runs=3000):
@@ -1229,7 +1278,8 @@ def build_roadmap_horizons(sim_runs=3000):
     ids = [wi["id"] for wi in wiql(q).get("workItems", [])]
     fields = ["System.Id", "System.WorkItemType", "System.State", "System.Title", "System.Parent",
               "Microsoft.VSTS.Common.StackRank", "Microsoft.VSTS.Common.ClosedDate",
-              "Microsoft.VSTS.Scheduling.TargetDate", "System.CreatedDate", "Microsoft.VSTS.Common.Priority"]
+              "Microsoft.VSTS.Scheduling.TargetDate", "System.CreatedDate", "Microsoft.VSTS.Common.Priority",
+              "System.AreaPath", INOVACAO_KANBAN_COL]
     allw = {it["id"]: it["fields"] for it in batch_fetch(ids, fields)}
     done_states = {"Closed", "Feito", "Resolved"}
     init_types = {"Feature", "Solicitação", "Discovery"}
@@ -1294,14 +1344,17 @@ def build_roadmap_horizons(sim_runs=3000):
                 "target": (f.get("Microsoft.VSTS.Scheduling.TargetDate") or "")[:10],
                 "rank": f.get("Microsoft.VSTS.Common.StackRank"),
                 "priority": f.get("Microsoft.VSTS.Common.Priority")}
-        if t in ("Feature", "Solicitação") and st == "Fazendo":
+        on_board = f.get("System.AreaPath") == "GRC Builder\\Inovação"
+        col = f.get(INOVACAO_KANBAN_COL) or ""
+        base["col"] = col
+        if on_board and t == "Feature" and col in RMH_AGORA_COLS:
             base.update(progress_and_forecast(i))
             agora.append(base)
-        elif t == "Feature" and st in ("New", "A fazer"):
+        elif on_board and t == "Feature" and col in RMH_PROXIMO_COLS:
             pf = progress_and_forecast(i)
             base.update({"done": pf["done"], "total": pf["total"]})
             proximo.append(base)
-        elif t == "Discovery" and st not in done_states:
+        elif on_board and t == "Discovery" and st not in done_states and col != "Feito":
             created = parse_dt(f.get("System.CreatedDate"))
             base["age_months"] = (NOW - created).days // 30 if created else None
             depois.append(base)
@@ -1329,7 +1382,7 @@ def build_roadmap_horizons(sim_runs=3000):
     rank_key = lambda x: (x["rank"] is None, x["rank"] or 0)
     proximo.sort(key=rank_key)
     depois.sort(key=rank_key)
-    agora.sort(key=lambda x: ({"previsao": 0, "pronta": 1, "parada": 2, "sem_itens": 3}[x["status"]], x["p85"] or ""))
+    agora.sort(key=rank_key)  # mesma ordem do board (Backlog Priority)
     entregue.sort(key=lambda x: x["closed"], reverse=True)
     out = {"agora": agora, "proximo": proximo, "depois": depois, "entregue": entregue, "vencidas": vencidas}
     print(f"  Agora {len(agora)} · Próximo {len(proximo)} · Depois {len(depois)} · Entregue (90d) {len(entregue)} · Datas vencidas {len(vencidas)}")
@@ -1346,9 +1399,14 @@ DEV_LEVELS = {
     "Henrique Guedes": "Especialista", "Guilherme Araujo": "Especialista",
     "Thiago Rego": "Arquiteto",
     "Rodrigo Lombardo Geribola": "Pleno", "Felipe Silva": "Pleno",
-    "Amanda Ribeiro": "Júnior", "Júlia Maria Santos Barroso": "Júnior", "Myllena de Souza Bitar": "Júnior",
+    "Júlia Maria Santos Barroso": "Júnior", "Myllena de Souza Bitar": "Júnior",
     "Henrique Romanini": "ABAP Júnior",
+    "Jonathan Assunção": "Especialista",
 }
+# fora da visão por desenvolvedor e das referências do time nessa visão
+DEV_METRICS_EXCLUDE = ["Amanda Ribeiro"]
+# início no time: ritmo e tendência contam a partir desta data
+DEV_START = {"Jonathan Assunção": "2026-10-20"}
 
 
 def _ado_get(path):
@@ -1491,7 +1549,7 @@ def build_metrics_v2():
                                 "motivo": motivo, "motivo_por": mpor, "motivo_em": mem})
     blocked.sort(key=lambda b: -(b["days"] or 0))
     out = {"generated": NOW.strftime("%Y-%m-%d"), "closed": closed, "wip": wip, "blocked": blocked,
-           "levels": DEV_LEVELS}
+           "levels": DEV_LEVELS, "exclude": DEV_METRICS_EXCLUDE, "start": DEV_START}
     print(f"  {len(closed)} entregas desde janeiro · WIP {len(wip)} · bloqueados {len(blocked)}")
     return out
 
@@ -1773,6 +1831,7 @@ def update_kpi_history(html, completion_fronts, flow_data, roadmap_horizons, pre
         "bloqueados": flow_data.get("blocked_count"),
         "paradas": sum(1 for x in agora if x.get("status") in ("parada", "sem_itens")),
         "prazo": (predictability or {}).get("on_time_pct"),
+        "prazo_sem": ((predictability or {}).get("semestre") or {}).get("on_time_pct"),
     }
     hist = [h for h in hist if h.get("date") != today["date"]] + [today]
     hist.sort(key=lambda h: h["date"])
